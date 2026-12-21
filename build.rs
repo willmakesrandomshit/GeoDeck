@@ -51,7 +51,40 @@ fn main() {
     let res_path = out_dir.join("geodeck.res");
 
     let escaped_ico = ico_path.to_string_lossy().replace('\\', "\\\\");
-    let rc_content = format!("1 ICON \"{escaped_ico}\"\n");
+    let version = env!("CARGO_PKG_VERSION");
+    let numbers = format!(
+        "{},{},{},0",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH")
+    );
+    let rc_content = format!(
+        r#"1 ICON "{escaped_ico}"
+1 VERSIONINFO
+FILEVERSION {numbers}
+PRODUCTVERSION {numbers}
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "ProductName", "GeoDeck"
+            VALUE "FileDescription", "GeoDeck"
+            VALUE "FileVersion", "{version}.0"
+            VALUE "ProductVersion", "{version}"
+            VALUE "OriginalFilename", "GeoDeck.exe"
+            VALUE "InternalName", "geodedeck"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+    );
 
     if let Err(e) = fs::write(&rc_path, rc_content) {
         println!("cargo:warning=Failed to write geodeck.rc: {e}");

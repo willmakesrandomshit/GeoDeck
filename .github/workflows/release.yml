@@ -1,160 +1,110 @@
-name: Build & Publish GeoDeck Release
+name: GeoDeck 1.0.1 Windows release
 
 on:
-  workflow_dispatch:
-    inputs:
-      release_tag:
-        description: "Target release tag to build & publish"
-        required: true
-        default: "1.0.0"
   push:
-    tags:
-      - "1.*"
-      - "2.*"
-      - "Alpha-*"
-      - "Beta-*"
-      - "RC-*"
+    branches: ['release/1.0.1']
 
-# Least privilege by default; only the publish job may write releases.
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
+concurrency:
+  group: windows-candidate-1.0.1
+  cancel-in-progress: false
 
 jobs:
-  resolve-tag:
-    name: Resolve Target Release Tag
-    runs-on: ubuntu-latest
-    outputs:
-      tag: ${{ steps.tag.outputs.tag }}
+  candidate:
+    if: github.ref == 'refs/heads/release/1.0.1'
+    runs-on: windows-2025
+    env:
+      VERSION: 1.0.1
+      APPROVED_SHA: ${{ github.sha }}
     steps:
-      - id: tag
-        # Values are passed through env (never interpolated into the script) and the tag
-        # is validated, because later jobs interpolate it into shell and PowerShell.
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ github.event.inputs.release_tag }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          if ! [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-            echo "Refusing release tag with unexpected characters." >&2
-            exit 1
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
-  build-windows:
-    name: Build Windows (x64)
-    needs: resolve-tag
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Run Rust integration & unit tests
-        run: cargo test -- --nocapture
-      - name: Build release binary
-        run: cargo build --release
-      - name: Package Windows release assets
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify approved source
         shell: pwsh
         run: |
-          $tag = "${{ needs.resolve-tag.outputs.tag }}"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $exeName = "GeoDeck-$tag-windows-x64.exe"
-          $zipName = "GeoDeck-$tag-windows-x64.zip"
-          Copy-Item "target/release/geodedeck.exe" "dist/$exeName"
-
-          $stage = "dist/win_stage"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/release/geodedeck.exe" "$stage/GeoDeck.exe"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$zipName" -Force
-          Remove-Item -Recurse -Force $stage
-
-          foreach ($f in @($exeName, $zipName)) {
-            $hash = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower()
-            "$hash  $f" | Set-Content -NoNewline "dist/$f.sha256"
+          if ($env:VERSION -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid stable version' }
+          if ($env:APPROVED_SHA -cne $env:GITHUB_SHA -or (git rev-parse HEAD) -cne $env:APPROVED_SHA) { throw 'Unexpected revision' }
+          git merge-base --is-ancestor 1265176a0f44ff885e2175f66e533ef27ec6ee32 HEAD
+          if ($LASTEXITCODE) { throw 'Security baseline missing' }
+          if (git tag --list $env:VERSION) { throw 'Version already tagged' }
+      - name: Test and build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          rustc -Vv
+          cargo -V
+          $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($meta.packages.Count -ne 1 -or $meta.packages[0].version -cne $env:VERSION) { throw 'Version mismatch' }
+          python -m unittest discover -s packaging
+          cargo test --locked --all-targets
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          git diff --exit-code
+      - name: Validate and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = "GeoDeck-$env:VERSION-windows-x64"
+          $exe = "target/x86_64-pc-windows-msvc/release/geodedeck.exe"
+          $info = (Get-Item $exe).VersionInfo
+          if ($info.ProductVersion -cne $env:VERSION -or $info.FileVersion -cne "$env:VERSION.0") { throw 'Wrong resource version' }
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
+          $offset = [BitConverter]::ToInt32($bytes, 60)
+          if ([BitConverter]::ToUInt32($bytes,$offset) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$offset+4) -ne 0x8664) { throw 'Expected PE x64' }
+          $check = Start-Process -FilePath $exe -ArgumentList '--self-check' -PassThru -Wait
+          if ($check.ExitCode -ne 0) { throw 'Self-check failed' }
+          Get-AuthenticodeSignature $exe | Select-Object Status
+          New-Item -ItemType Directory -Path dist,stage | Out-Null
+          Copy-Item $exe "dist/$base.exe"
+          Copy-Item $exe stage/GeoDeck.exe
+          Compress-Archive -Path stage/GeoDeck.exe -DestinationPath "dist/$base.zip"
+          Expand-Archive "dist/$base.zip" -DestinationPath extracted
+          if ((Get-FileHash extracted/GeoDeck.exe).Hash -ne (Get-FileHash "dist/$base.exe").Hash) { throw 'ZIP differs' }
+          foreach ($file in @("$base.exe", "$base.zip")) {
+            $hash = (Get-FileHash "dist/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file" | Set-Content -Encoding utf8NoBOM "dist/$file.sha256"
+            "$hash  $file" | Add-Content -Encoding utf8NoBOM dist/SHA256SUMS.txt
           }
-      - uses: actions/upload-artifact@v4
+          python packaging/verify_candidate.py dist $env:VERSION
+          if ($LASTEXITCODE) { throw 'Package verification failed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: geodeck-windows
-          path: dist/GeoDeck-*
+          name: GeoDeck-1.0.1-${{ github.sha }}
+          path: dist/*
           if-no-files-found: error
 
-  publish-release:
-    name: Publish Windows Release
-    needs: [resolve-tag, build-windows]
+  publish:
+    needs: candidate
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          path: raw_artifacts
-      - name: Gather assets, generate SHA256SUMS.txt, and publish release
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: GeoDeck-1.0.1-${{ github.sha }}
+          path: dist
+      - name: Verify and publish the approved Windows build
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ needs.resolve-tag.outputs.tag }}"
-          mkdir -p release_assets
-          find raw_artifacts -type f -exec cp {} release_assets/ \;
-          ls -la release_assets
-
-          (
-            cd release_assets
-            sha256sum *.exe *.zip > SHA256SUMS.txt
-          )
-
-          cat <<'EOF' > release_notes.md
-          ## GeoDeck __TAG__ — Windows (x64) Release
-
-          Full desktop manager for Geometry Dash with a redesigned **Precision Rhythm Workbench** UI, bundled static typography (Space Grotesk, IBM Plex Sans, JetBrains Mono), official Geometry Dash hero artwork, paginated Pointercrate Top 150 Demonlist + save progress matching, DPAPI AES-256-GCM Encrypted Save Vault, NONG song library, native Discord Rich Presence, and verified GitHub auto-updates.
-
-          ### Downloads
-          - **Windows (x64):** `GeoDeck-__TAG__-windows-x64.exe` (standalone) or `GeoDeck-__TAG__-windows-x64.zip`
-          - **Checksums:** `SHA256SUMS.txt` and per-asset `.sha256` sidecars
-
-          ### Highlights
-          - **Demonlist & Player Progress:** Paginated Pointercrate Top 150 API client cross-referenced against local `CCGameManager.dat` progress (`BEATEN 100%` / `X% · N att`), Stars, Demons, Moons, Diamonds, Coins, Orbs, Active Grinds, and Completed Demons.
-          - **Encrypted Save Vault, Slots, Salvage & Compactor:** DPAPI AES-256-GCM snapshots, Multi-Profile Save Slots, Save Doctor `.dat`/`.bak` salvage, `CCLocalLevels.dat` bloat compactor, and portable `.geodesync` setup bundles.
-          - **Texture Pack Manager & NONG Audio Hub:** Safe `.zip`/folder texture packs with automatic `Resources_Vanilla_Backup`, IEEE CRC-32 PNG structural verification, Practice Music / Death SFX replacers, and offline-first human-readable NONG song library.
-          - **8-Point Health Diagnostics (`Ctrl+H`) & Mod Studio:** Steam layout check, Windows PE x86/x64 audit, VC++ x86 check, OneDrive stub pinning, Keybind Doctor collision scanner, Quick Mod Presets, Steam Update Lock, `prevter.imageplus` safeguard, and native Discord RPC.
-          EOF
-          sed -i "s/__TAG__/${TAG}/g" release_notes.md
-
-          if [[ "$TAG" == Alpha-* || "$TAG" == Beta-* || "$TAG" == RC-* || "$TAG" == *-* ]]; then
-            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-              gh release upload "$TAG" release_assets/* --repo "${{ github.repository }}" --clobber
-              gh release edit "$TAG" \
-                --repo "${{ github.repository }}" \
-                --prerelease \
-                --title "GeoDeck ${TAG}" \
-                --notes-file release_notes.md
-            else
-              gh release create "$TAG" release_assets/* \
-                --repo "${{ github.repository }}" \
-                --prerelease \
-                --title "GeoDeck ${TAG}" \
-                --notes-file release_notes.md
-            fi
-          else
-            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-              gh release upload "$TAG" release_assets/* --repo "${{ github.repository }}" --clobber
-              gh release edit "$TAG" \
-                --repo "${{ github.repository }}" \
-                --prerelease=false \
-                --latest \
-                --title "GeoDeck ${TAG}" \
-                --notes-file release_notes.md
-            else
-              gh release create "$TAG" release_assets/* \
-                --repo "${{ github.repository }}" \
-                --latest \
-                --title "GeoDeck ${TAG}" \
-                --notes-file release_notes.md
-            fi
-          fi
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 packaging/verify_candidate.py dist 1.0.1
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          sed -n '5,/^## Maintainer/{ /^## Maintainer/!p; }' RELEASE-1.0.1.md > notes.md
+          echo 'Windows x64 only. This build is unsigned.' >> notes.md
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/1.0.1" | jq -e 'all(.[]; .ref != "refs/tags/1.0.1")'
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/1.0.1 -f sha="$GITHUB_SHA"
+          gh release create 1.0.1 dist/* --verify-tag --title 'GeoDeck 1.0.1' --notes-file notes.md --draft
+          gh release download 1.0.1 --dir downloaded
+          for f in dist/*; do cmp "$f" "downloaded/$(basename "$f")"; done
+          gh release edit 1.0.1 --draft=false --latest

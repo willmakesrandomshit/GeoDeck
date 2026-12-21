@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const APP_RELEASE_TAG: &str = "1.0.0";
+pub const APP_RELEASE_TAG: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug)]
 pub struct UpdateCheckResult {
@@ -30,6 +30,8 @@ struct GithubRelease {
     body: String,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     #[serde(default)]
     assets: Vec<GithubAsset>,
 }
@@ -56,27 +58,14 @@ pub fn select_platform_asset_for<'a>(
         .collect();
 
     match target_os {
-        "windows" => candidates
-            .iter()
-            .copied()
-            .find(|a| {
-                let l = a.name.to_lowercase();
-                (l.contains("windows") || l.contains("win")) && l.ends_with(".exe")
-            })
-            .or_else(|| {
-                candidates.iter().copied().find(|a| {
-                    let l = a.name.to_lowercase();
-                    (l.contains("windows") || l.contains("win")) && l.ends_with(".zip")
-                })
-            })
-            .or_else(|| {
-                candidates.iter().copied().find(|a| {
-                    let l = a.name.to_lowercase();
-                    !l.contains("linux")
-                        && !l.contains("macos")
-                        && (l.ends_with(".exe") || l.ends_with(".zip"))
-                })
-            }),
+        "windows" if target_arch == "x86_64" => ["exe", "zip"].iter().find_map(|ext| {
+            let suffix = format!("-windows-x64.{ext}");
+            candidates
+                .iter()
+                .copied()
+                .find(|a| a.name.starts_with("GeoDeck-") && a.name.ends_with(&suffix))
+        }),
+        "windows" => None,
         "macos" => {
             let arch_tok = if target_arch == "aarch64" || target_arch == "arm64" {
                 "arm64"
@@ -129,11 +118,7 @@ pub fn current_app_display_version() -> &'static str {
 
 pub fn normalize_repo_slug(input: &str) -> Result<String, String> {
     let mut s = input.trim();
-    for prefix in [
-        "https://github.com/",
-        "http://github.com/",
-        "github.com/",
-    ] {
+    for prefix in ["https://github.com/", "http://github.com/", "github.com/"] {
         if let Some(rest) = s.strip_prefix(prefix) {
             s = rest;
             break;
@@ -145,7 +130,10 @@ pub fn normalize_repo_slug(input: &str) -> Result<String, String> {
     let owner = parts.next().unwrap_or("").trim();
     let repo = parts.next().unwrap_or("").trim();
     if owner.is_empty() || repo.is_empty() || parts.next().is_some() {
-        return Err("Invalid GitHub repository (expected owner/repo or https://github.com/owner/repo)".into());
+        return Err(
+            "Invalid GitHub repository (expected owner/repo or https://github.com/owner/repo)"
+                .into(),
+        );
     }
     Ok(format!("{owner}/{repo}"))
 }
@@ -190,9 +178,104 @@ fn is_legacy_geodesync_release(rel: &GithubRelease) -> bool {
     false
 }
 
+fn latest_stable(releases: Vec<GithubRelease>) -> Option<(Version, GithubRelease)> {
+    releases
+        .into_iter()
+        .filter(|r| !r.draft && !r.prerelease && !is_legacy_geodesync_release(r))
+        .filter_map(|r| {
+            let version = parse_release_version(&r.tag_name).ok()?;
+            version.pre.is_empty().then_some((version, r))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+}
+
+fn valid_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn checksum_line(text: &str, name: &str, sidecar: bool) -> Result<String, String> {
+    let mut found = None;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let (hash, file) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let file = file
+            .trim_start()
+            .strip_prefix('*')
+            .unwrap_or(file.trim_start());
+        if file != name && !(sidecar && file.is_empty()) {
+            if sidecar {
+                return Err("Wrong checksum filename".into());
+            }
+            continue;
+        }
+        if !valid_hash(hash) || found.is_some() {
+            return Err("Invalid or duplicate checksum".into());
+        }
+        found = Some(hash.to_ascii_lowercase());
+    }
+    found.ok_or_else(|| "No matching checksum entry".into())
+}
+
+fn checksum_for(
+    agent: &ureq::Agent,
+    assets: &[GithubAsset],
+    target: &GithubAsset,
+) -> Result<Option<String>, String> {
+    resolve_checksums(assets, target, |meta| {
+        let mut text = String::new();
+        agent
+            .get(&meta.browser_download_url)
+            .call()
+            .map_err(|e| format!("Checksum request failed: {e}"))?
+            .into_reader()
+            .take(65537)
+            .read_to_string(&mut text)
+            .map_err(|e| format!("Checksum read failed: {e}"))?;
+        if text.len() > 65536 {
+            return Err("Checksum file too large".into());
+        }
+        Ok(text)
+    })
+}
+
+fn resolve_checksums(
+    assets: &[GithubAsset],
+    target: &GithubAsset,
+    fetch: impl Fn(&GithubAsset) -> Result<String, String>,
+) -> Result<Option<String>, String> {
+    let mut expected = match target.digest.as_deref() {
+        None => None,
+        Some(digest) => Some(
+            digest
+                .strip_prefix("sha256:")
+                .filter(|h| valid_hash(h))
+                .ok_or("Invalid GitHub SHA-256 digest")?
+                .to_ascii_lowercase(),
+        ),
+    };
+    let sidecar = format!("{}.sha256", target.name);
+    for name in [sidecar.as_str(), "SHA256SUMS.txt"] {
+        let mut matching = assets.iter().filter(|a| a.name == name);
+        let Some(meta) = matching.next() else {
+            continue;
+        };
+        if matching.next().is_some() {
+            return Err("Duplicate checksum asset".into());
+        }
+        let text = fetch(meta)?;
+        let hash = checksum_line(&text, &target.name, name == sidecar)?;
+        if expected.as_ref().is_some_and(|v| v != &hash) {
+            return Err("Release checksums disagree".into());
+        }
+        expected = Some(hash);
+    }
+    expected
+        .map(Some)
+        .ok_or_else(|| "Release has no SHA-256 checksum".into())
+}
+
 pub fn check_github_updates(repo: &str) -> Result<UpdateCheckResult, String> {
     let slug = normalize_repo_slug(repo)?;
-    let url = format!("https://api.github.com/repos/{slug}/releases?per_page=10");
+    let url = format!("https://api.github.com/repos/{slug}/releases?per_page=100");
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
         .timeout_read(Duration::from_secs(10))
@@ -200,7 +283,10 @@ pub fn check_github_updates(repo: &str) -> Result<UpdateCheckResult, String> {
 
     let resp = agent
         .get(&url)
-        .set("User-Agent", &format!("GeoDeck/{}", current_app_display_version()))
+        .set(
+            "User-Agent",
+            &format!("GeoDeck/{}", current_app_display_version()),
+        )
         .set("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("Update check failed: {e}"))?;
@@ -209,20 +295,8 @@ pub fn check_github_updates(repo: &str) -> Result<UpdateCheckResult, String> {
         .into_json()
         .map_err(|e| format!("Failed to parse GitHub releases JSON: {e}"))?;
 
-    let current_ver = parse_release_version(APP_RELEASE_TAG)
-        .unwrap_or_else(|_| Version::parse("1.0.0").unwrap());
-
-    let mut best: Option<(Version, GithubRelease)> = None;
-    for rel in releases {
-        if rel.draft || is_legacy_geodesync_release(&rel) {
-            continue;
-        }
-        if let Ok(ver) = parse_release_version(&rel.tag_name) {
-            if best.as_ref().is_none_or(|(b_ver, _)| ver > *b_ver) {
-                best = Some((ver, rel));
-            }
-        }
-    }
+    let current_ver = parse_release_version(APP_RELEASE_TAG)?;
+    let best = latest_stable(releases);
 
     let Some((latest_ver, rel)) = best else {
         return Ok(UpdateCheckResult {
@@ -237,66 +311,18 @@ pub fn check_github_updates(repo: &str) -> Result<UpdateCheckResult, String> {
         });
     };
 
-    let platform_asset = select_platform_asset_for(
-        &rel.assets,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    );
+    let platform_asset =
+        select_platform_asset_for(&rel.assets, std::env::consts::OS, std::env::consts::ARCH);
 
-    let mut expected_sha256 = platform_asset
-        .and_then(|a| a.digest.as_deref())
-        .and_then(|d| d.strip_prefix("sha256:").map(|s| s.to_string()));
-
-    if expected_sha256.is_none() {
-        if let Some(asset) = platform_asset {
-            let sidecar_name = format!("{}.sha256", asset.name).to_lowercase();
-            let sha_asset = rel
-                .assets
-                .iter()
-                .find(|a| a.name.to_lowercase() == sidecar_name)
-                .or_else(|| {
-                    rel.assets
-                        .iter()
-                        .find(|a| a.name.to_lowercase() == "sha256sums.txt")
-                })
-                .or_else(|| {
-                    rel.assets
-                        .iter()
-                        .find(|a| a.name.to_lowercase().ends_with(".sha256"))
-                });
-            if let Some(sha_asset) = sha_asset {
-                if let Ok(r) = agent
-                    .get(&sha_asset.browser_download_url)
-                    .set(
-                        "User-Agent",
-                        &format!("GeoDeck/{}", current_app_display_version()),
-                    )
-                    .call()
-                {
-                    if let Ok(text) = r.into_string() {
-                        let target_lower = asset.name.to_lowercase();
-                        for line in text.lines() {
-                            if text.lines().count() > 1 && !line.to_lowercase().contains(&target_lower) {
-                                continue;
-                            }
-                            if let Some(token) = line.split_whitespace().next() {
-                                if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit())
-                                {
-                                    expected_sha256 = Some(token.to_lowercase());
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let expected_sha256 = match platform_asset {
+        Some(asset) if latest_ver > current_ver => checksum_for(&agent, &rel.assets, asset)?,
+        _ => None,
+    };
 
     Ok(UpdateCheckResult {
         current_version: APP_RELEASE_TAG.into(),
         latest_version: rel.tag_name.clone(),
-        update_available: latest_ver > current_ver,
+        update_available: latest_ver > current_ver && platform_asset.is_some(),
         release_url: rel.html_url,
         release_notes: rel.body,
         asset_name: platform_asset.map(|a| a.name.clone()),
@@ -312,8 +338,14 @@ pub fn download_and_verify_update(
 ) -> Result<PathBuf, String> {
     // Fail closed: never stage an update that cannot be verified.
     let Some(expected) = expected_sha256.filter(|s| !s.trim().is_empty()) else {
-        return Err("This release publishes no SHA-256 checksum; refusing to stage an unverified update.".into());
+        return Err(
+            "This release publishes no SHA-256 checksum; refusing to stage an unverified update."
+                .into(),
+        );
     };
+    if !valid_hash(expected.trim()) {
+        return Err("Invalid SHA-256 checksum".into());
+    }
     let updates_dir = crate::core::config::config_dir().join("updates");
     fs::create_dir_all(&updates_dir).map_err(|e| format!("Create updates dir: {e}"))?;
     let safe_name: String = asset_name
@@ -334,35 +366,166 @@ pub fn download_and_verify_update(
         .build();
     let resp = agent
         .get(asset_url)
-        .set("User-Agent", &format!("GeoDeck/{}", current_app_display_version()))
+        .set(
+            "User-Agent",
+            &format!("GeoDeck/{}", current_app_display_version()),
+        )
         .call()
         .map_err(|e| format!("Download failed: {e}"))?;
 
     // Cap the download so a bad or hostile release cannot exhaust memory.
     const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
-    let mut reader = resp.into_reader().take(MAX_UPDATE_BYTES + 1);
-    let mut buf = Vec::new();
-    reader
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Read stream failed: {e}"))?;
-    if buf.len() as u64 > MAX_UPDATE_BYTES {
-        return Err("Update download exceeds the size limit; refusing to stage it.".into());
+    stage_verified(resp.into_reader(), dest, expected, MAX_UPDATE_BYTES)
+}
+
+fn stage_verified(
+    input: impl Read,
+    dest: PathBuf,
+    expected: &str,
+    limit: u64,
+) -> Result<PathBuf, String> {
+    let updates_dir = dest.parent().ok_or("Missing staging directory")?;
+    let mut reader = input.take(limit.saturating_add(1));
+    let tmp = updates_dir.join(format!("geodeck-{:032x}.part", rand::random::<u128>()));
+    let mut file = fs::File::create_new(&tmp).map_err(|e| format!("Create staged update: {e}"))?;
+    let result = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        let mut total = 0u64;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Read update: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > limit {
+                return Err("Update exceeds size limit".into());
+            }
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("Write update: {e}"))?;
+        }
+        if total == 0 || !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected.trim()) {
+            return Err("Update SHA-256 mismatch or empty file".into());
+        }
+        file.sync_all().map_err(|e| format!("Flush update: {e}"))?;
+        drop(file);
+        fs::rename(&tmp, &dest).map_err(|e| format!("Finalize staged update: {e}"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map(|_| dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_rejects_invalid_data_without_replacing_valid_files() {
+        let dir = std::env::temp_dir().join(format!("geodeck-{}", rand::random::<u128>()));
+        fs::create_dir(&dir).unwrap();
+        let dest = dir.join("app.exe");
+        let hash = format!("{:x}", Sha256::digest(b"good"));
+        stage_verified(&b"good"[..], dest.clone(), &hash, 4).unwrap();
+        for bytes in [b"bad".as_slice(), b"", b"oversize"] {
+            let digest = if bytes.len() == 3 {
+                hash.clone()
+            } else {
+                format!("{:x}", Sha256::digest(bytes))
+            };
+            assert!(stage_verified(bytes, dest.clone(), &digest, 4).is_err());
+            assert_eq!(fs::read(&dest).unwrap(), b"good");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
-    let mut hasher = Sha256::new();
-    hasher.update(&buf);
-    let actual = format!("{:x}", hasher.finalize());
-
-    if !actual.eq_ignore_ascii_case(expected.trim()) {
-        return Err(format!(
-            "Update SHA-256 mismatch: expected {}, got {}",
-            expected, actual
-        ));
+    #[test]
+    fn stable_channel_and_version_order() {
+        let releases = serde_json::from_str(
+            r#"[
+            {"tag_name":"2.0.0","draft":true,"html_url":""},
+            {"tag_name":"1.0.1","html_url":""},
+            {"tag_name":"v3.0.1","name":"GeodeSync v3.0.1","html_url":""},
+            {"tag_name":"Beta-1.1.0","html_url":""},
+            {"tag_name":"1.2.0","prerelease":true,"html_url":""},
+            {"tag_name":"invalid","html_url":""},
+            {"tag_name":"1.0.0","html_url":""}
+        ]"#,
+        )
+        .unwrap();
+        let (v, _) = latest_stable(releases).unwrap();
+        assert_eq!(v, Version::new(1, 0, 1));
+        assert!(v > Version::new(1, 0, 0));
+        assert!(v < Version::new(1, 0, 2));
+        assert_eq!(current_app_version(), current_app_display_version());
     }
 
-    // Write to a temp file and rename so a failed write never leaves a half-written update.
-    let tmp = dest.with_extension("part");
-    fs::write(&tmp, &buf).map_err(|e| format!("Write staged update: {e}"))?;
-    fs::rename(&tmp, &dest).map_err(|e| format!("Finalize staged update: {e}"))?;
-    Ok(dest)
+    #[test]
+    fn checksum_must_identify_exact_asset() {
+        let h = "A".repeat(64);
+        let sums = format!("{h}  app.exe.zip\r\n{h} *app.exe\r\n");
+        assert_eq!(
+            checksum_line(&sums, "app.exe", false).unwrap(),
+            h.to_lowercase()
+        );
+        assert!(checksum_line(&sums, "app", false).is_err());
+        assert!(checksum_line(&sums.repeat(2), "app.exe", false).is_err());
+        assert!(checksum_line(&format!("{h}  app.zip"), "app.exe", true).is_err());
+        assert!(checksum_line("bad", "app.exe", true).is_err());
+        assert!(checksum_line(&h, "app.exe", false).is_err());
+        assert!(checksum_line(&h, "app.exe", true).is_ok());
+    }
+
+    #[test]
+    fn independent_checksum_sources_must_agree() {
+        let hash = "1".repeat(64);
+        let mut target = GithubAsset {
+            name: "app.exe".into(),
+            browser_download_url: String::new(),
+            digest: None,
+        };
+        let assets =
+            ["unrelated.sha256", "app.exe.sha256", "SHA256SUMS.txt"].map(|name| GithubAsset {
+                name: name.into(),
+                ..target.clone()
+            });
+        assert!(resolve_checksums(&assets[..1], &target, |_| panic!()).is_err());
+        target.digest = Some(format!("sha256:{hash}"));
+        let value = resolve_checksums(&assets, &target, |asset| {
+            assert_ne!(asset.name, "unrelated.sha256");
+            Ok(format!("{hash}  app.exe"))
+        })
+        .unwrap();
+        assert_eq!(value, Some(hash));
+        assert!(resolve_checksums(&assets, &target, |_| Ok("2".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn windows_package_priority() {
+        let assets =
+            ["arm64.exe", "x64.zip", "x64.exe.sha256", "x64.exe"].map(|suffix| GithubAsset {
+                name: format!("GeoDeck-1.0.1-windows-{suffix}"),
+                browser_download_url: String::new(),
+                digest: None,
+            });
+        assert_eq!(
+            select_platform_asset_for(&assets, "windows", "x86_64")
+                .unwrap()
+                .name,
+            assets[3].name
+        );
+        assert_eq!(
+            select_platform_asset_for(&assets[..2], "windows", "x86_64")
+                .unwrap()
+                .name,
+            assets[1].name
+        );
+        assert!(select_platform_asset_for(&assets, "windows", "aarch64").is_none());
+    }
 }

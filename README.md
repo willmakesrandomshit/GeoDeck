@@ -1,4 +1,4 @@
-# GeoDeck (Alpha-1.0.0)
+# GeoDeck 1.0.1 (Windows x64)
 
 All-in-one **Geometry Dash Launcher, Version Slot Manager, Geode Mod Studio, NONG Song Library, and Encrypted Backup Vault** written in **Rust**.
 
@@ -20,6 +20,7 @@ All-in-one **Geometry Dash Launcher, Version Slot Manager, Geode Mod Studio, NON
   - Persistent offline cache (`song_metadata_cache.json`), search/sort/format/status filtering, manual song renaming, and NONG track replacement with automatic original track backup & restoration.
 - **Encrypted Save Vault & Diagnostics**:
   - Windows DPAPI master key (`vault.key.dpapi`) + AES-256-GCM encryption + SHA-256 & XML integrity verification (`CCGameManager.dat` / `CCLocalLevels.dat`) with strict `GJP`/`GJP2` privacy filtering.
+  - Unix builds use a local owner-only key file (0600). File permissions do not encrypt the key at rest.
   - Automatic pre-launch, post-exit, and periodic backup scheduler + legacy GeodeSync/GDLauncher backup migration.
   - Geode crash log parser with stack trace viewer, 1-click Disable Faulty Mod, and redacted summary export.
 - **Automatic GitHub Updates**:
@@ -28,9 +29,9 @@ All-in-one **Geometry Dash Launcher, Version Slot Manager, Geode Mod Studio, NON
 ## Build & Run
 
 ```powershell
-cargo test
-cargo run -- --self-check
-cargo build --release
+cargo test --locked --all-targets
+cargo run --locked -- --self-check
+cargo build --locked --release
 ```
 
 ## Launch trailer
